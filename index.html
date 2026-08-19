@@ -220,7 +220,8 @@
             <option value="auto">✨ Авто-Гибрид</option>
             <option value="gemini">⚡ Google Gemini</option>
             <option value="groq">🚀 Groq</option>
-            <option value="claude">🧠 Claude</option>
+            <option value="puter">🧠 Claude бесплатно (Puter)</option>
+            <option value="claude">🧠 Claude (свой ключ Anthropic)</option>
             <option value="openai">🤖 OpenAI-совместимый</option>
             <option value="pollinations">🌐 Free AI (Pollinations)</option>
           </select>
@@ -418,6 +419,22 @@
         <label class="block text-slate-300">Base URL (OpenAI-совместимый)
           <input type="text" id="set_openaiBase" class="w-full mt-1 bg-slate-900 border border-darkborder rounded-lg p-2 font-mono focus:border-amber-500 focus:outline-none" placeholder="https://api.openai.com/v1">
         </label>
+      </div>
+
+      <div class="space-y-2 border-t border-darkborder pt-3">
+        <div class="text-[11px] font-bold text-amber-400 uppercase tracking-wide">Claude без ключа (Puter)</div>
+        <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+          <input type="checkbox" id="set_puterEnabled" class="accent-amber-500"> Использовать Puter как движок
+        </label>
+        <div class="flex items-center gap-1.5">
+          <select id="set_puterModel" class="flex-1 bg-slate-900 border border-darkborder rounded p-1.5 font-mono text-[11px]"></select>
+          <button type="button" data-act="puter-refresh" class="px-2 py-1.5 bg-slate-800 hover:bg-slate-700 border border-darkborder rounded text-[11px]" title="Обновить список">
+            <i class="fa-solid fa-rotate"></i>
+          </button>
+        </div>
+        <p class="text-[10px] text-slate-500">Puter (puter.com) даёт доступ к Claude по модели «платит пользователь»:
+          ключ Anthropic не нужен, но при первом запросе откроется окно входа в <b>ваш</b> аккаунт Puter,
+          и действуют его лимиты. Официального бесплатного API у Anthropic нет.</p>
       </div>
 
       <div class="space-y-2 border-t border-darkborder pt-3">
@@ -731,6 +748,7 @@ const S = {
     groqModel: 'llama-3.3-70b-versatile',
     claudeModel: 'claude-sonnet-4-20250514',
     openaiModel: 'gpt-4o-mini',
+    puterEnabled: false, puterModel: 'anthropic:anthropic/claude-sonnet-4-5',
     temp: 0.3, lang: 'ru', engine: 'auto', ctxMode: 'smart',
     autoApply: true, stream: true, autoSaveDisk: true, persist: true,
     deploy: { provider: 'github', ghToken: '', ghRepo: '', nlToken: '', nlSite: '',
@@ -1805,6 +1823,80 @@ async function callClaude(prompt, ctx, onDelta, signal) {
   return { text: acc, model: 'Claude ' + S.cfg.claudeModel };
 }
 
+/* ---- Claude through Puter: no Anthropic key, the user signs into Puter ---- */
+let puterLoading = null;
+function loadPuter() {
+  if (window.puter && window.puter.ai) return Promise.resolve();
+  if (puterLoading) return puterLoading;
+  puterLoading = new Promise(function (resolve, reject) {
+    const sc = document.createElement('script');
+    sc.src = 'https://js.puter.com/v2/';
+    sc.async = true;
+    sc.onload = function () { resolve(); };
+    sc.onerror = function () { puterLoading = null; reject(new Error('не удалось загрузить js.puter.com')); };
+    document.head.appendChild(sc);
+    setTimeout(function () { if (!window.puter) { puterLoading = null; reject(new Error('таймаут загрузки Puter SDK')); } }, 15000);
+  });
+  return puterLoading;
+}
+
+async function puterModels() {
+  const res = await fetch('https://api.puter.com/puterai/chat/models');
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const j = await res.json();
+  const all = j.models || j;
+  return all.filter(function (m) { return String(m).toLowerCase().indexOf('claude') >= 0; });
+}
+
+async function callPuter(prompt, ctx, onDelta, signal) {
+  await loadPuter();
+  const signedIn = !!(window.puter.auth && window.puter.auth.isSignedIn && window.puter.auth.isSignedIn());
+  if (!signedIn) setStatus('Puter: нужен вход в ваш аккаунт (откроется окно)', 'busy');
+
+  const messages = [{ role: 'system', content: SYSTEM_PROMPT }]
+    .concat(historyMessages())
+    .concat([{ role: 'user', content: ctx + '\n\nЗАДАЧА: ' + prompt }]);
+
+  /* model ids change over time - try the configured one, then sane fallbacks */
+  const candidates = [S.cfg.puterModel,
+    'anthropic:anthropic/claude-sonnet-4-5',
+    'anthropic:anthropic/claude-sonnet-5',
+    'claude-sonnet-4-5', 'claude'].filter(function (v, i, a) { return v && a.indexOf(v) === i; });
+
+  let lastErr = null;
+  for (const model of candidates) {
+    try {
+      const resp = await window.puter.ai.chat(messages, { model: model, stream: !!S.cfg.stream });
+      let acc = '';
+      if (S.cfg.stream && resp && typeof resp[Symbol.asyncIterator] === 'function') {
+        for await (const part of resp) {
+          if (signal && signal.aborted) { const e = new Error('aborted'); e.name = 'AbortError'; throw e; }
+          const t = (part && (part.text || part.content)) || '';
+          if (t) { acc += t; onDelta(t); }
+        }
+      } else {
+        acc = typeof resp === 'string' ? resp
+          : (resp && resp.message && resp.message.content
+              ? (Array.isArray(resp.message.content) ? resp.message.content.map(function (c) { return c.text || ''; }).join('') : resp.message.content)
+              : (resp && resp.text) || String(resp || ''));
+        if (acc) onDelta(acc);
+      }
+      if (!acc.trim()) { lastErr = 'пустой ответ (' + model + ')'; continue; }
+      if (S.cfg.puterModel !== model) { S.cfg.puterModel = model; }
+      if (!S.cfg.puterEnabled) { S.cfg.puterEnabled = true; }
+      saveCfg(); renderProviderDots();
+      return { text: acc, model: 'Claude/Puter ' + model.split('/').pop() };
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      lastErr = (e && (e.message || e.error || JSON.stringify(e))) || 'ошибка Puter';
+      if (/auth|sign|login/i.test(String(lastErr))) {
+        throw new Error('нужен вход в аккаунт Puter — нажмите ещё раз и подтвердите вход в открывшемся окне');
+      }
+    }
+  }
+  throw new Error(String(lastErr || 'Puter недоступен'));
+}
+
 async function callPollinations(prompt, ctx, onDelta, signal) {
   const messages = [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: ctx + '\n\nЗАДАЧА: ' + prompt }];
   /* free endpoints change often — try several shapes before giving up */
@@ -1862,6 +1954,7 @@ function providerChain() {
     { id: 'groq', fn: callGroq, has: () => !!S.cfg.groqKey.trim(), name: 'Groq', color: 'text-green-400' },
     { id: 'claude', fn: callClaude, has: () => !!S.cfg.claudeKey.trim(), name: 'Claude', color: 'text-orange-400' },
     { id: 'openai', fn: callOpenAI, has: () => !!S.cfg.openaiKey.trim(), name: 'OpenAI', color: 'text-emerald-400' },
+    { id: 'puter', fn: callPuter, has: () => !!S.cfg.puterEnabled, name: 'Claude/Puter', color: 'text-orange-300' },
     { id: 'pollinations', fn: callPollinations, has: () => true, name: 'Free AI', color: 'text-slate-400' }
   ];
   if (eng === 'auto') return all.filter(p => p.has());
@@ -1874,11 +1967,15 @@ function renderProviderDots() {
     { k: 'geminiKey', n: 'Gemini' }, { k: 'groqKey', n: 'Groq' },
     { k: 'claudeKey', n: 'Claude' }, { k: 'openaiKey', n: 'OpenAI' }
   ];
-  el.innerHTML = all.map(p => {
+  let html = all.map(p => {
     const on = !!String(S.cfg[p.k] || '').trim();
     return '<span class="flex items-center gap-1 ' + (on ? 'text-slate-300' : 'text-slate-600') + '">' +
       '<i class="fa-solid fa-circle text-[6px] ' + (on ? 'text-emerald-400' : 'text-slate-700') + '"></i>' + p.n + '</span>';
-  }).join('') + '<span class="flex items-center gap-1 text-slate-300"><i class="fa-solid fa-circle text-[6px] text-cyan-400"></i>Free</span>';
+  }).join('');
+  html += '<span class="flex items-center gap-1 ' + (S.cfg.puterEnabled ? 'text-slate-300' : 'text-slate-600') + '">' +
+    '<i class="fa-solid fa-circle text-[6px] ' + (S.cfg.puterEnabled ? 'text-emerald-400' : 'text-slate-700') + '"></i>Puter</span>';
+  html += '<span class="flex items-center gap-1 text-slate-300"><i class="fa-solid fa-circle text-[6px] text-cyan-400"></i>Free</span>';
+  el.innerHTML = html;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3493,6 +3590,8 @@ function openSettings() {
   setv('set_geminiModel', S.cfg.geminiModel); setv('set_groqModel', S.cfg.groqModel);
   setv('set_claudeModel', S.cfg.claudeModel); setv('set_openaiModel', S.cfg.openaiModel);
   setv('set_temp', S.cfg.temp); setv('set_lang', S.cfg.lang);
+  $('set_puterEnabled').checked = !!S.cfg.puterEnabled;
+  fillPuterModels();
   $('tempVal').textContent = S.cfg.temp;
   $('set_autoApply').checked = S.cfg.autoApply;
   $('set_stream').checked = S.cfg.stream;
@@ -3510,6 +3609,8 @@ function saveSettings() {
   S.cfg.groqModel = val('set_groqModel').trim() || 'llama-3.3-70b-versatile';
   S.cfg.claudeModel = val('set_claudeModel').trim() || 'claude-sonnet-4-20250514';
   S.cfg.openaiModel = val('set_openaiModel').trim() || 'gpt-4o-mini';
+  S.cfg.puterEnabled = $('set_puterEnabled').checked;
+  if (val('set_puterModel')) S.cfg.puterModel = val('set_puterModel');
   S.cfg.temp = parseFloat(val('set_temp')) || 0;
   S.cfg.lang = val('set_lang') || 'ru';
   S.cfg.autoApply = $('set_autoApply').checked;
@@ -3522,6 +3623,22 @@ function saveSettings() {
   closeModal('settings');
   toast('Настройки сохранены', 'ok');
 }
+/** Populate the Puter model picker from the live catalogue. */
+async function fillPuterModels(force) {
+  const sel = $('set_puterModel');
+  if (!sel) return;
+  if (sel.options.length && !force) return;
+  sel.innerHTML = '<option value="' + escAttr(S.cfg.puterModel) + '">' + esc(S.cfg.puterModel) + '</option>';
+  try {
+    const models = await puterModels();
+    if (!models.length) return;
+    sel.innerHTML = models.map(function (m) {
+      return '<option value="' + escAttr(m) + '"' + (m === S.cfg.puterModel ? ' selected' : '') + '>' + esc(String(m).split('/').pop()) + '</option>';
+    }).join('');
+    if (models.indexOf(S.cfg.puterModel) < 0) sel.value = models[0];
+  } catch (e) { /* keep the single fallback option */ }
+}
+
 /* Live check of every configured provider: which one actually answers */
 async function diagnose() {
   /* use whatever is currently typed in the form, not only the saved values */
@@ -3596,6 +3713,14 @@ async function diagnose() {
     } catch (e) { row('Claude', false, 'сеть/CORS: ' + e.message); }
   } else row('Claude', false, 'ключ не задан');
 
+  /* Claude via Puter */
+  try {
+    await loadPuter();
+    const signed = !!(window.puter.auth && window.puter.auth.isSignedIn && window.puter.auth.isSignedIn());
+    const models = await puterModels();
+    row('Puter', true, 'SDK загружен, моделей Claude: ' + models.length + (signed ? ', вход выполнен' : ', вход не выполнен (запросят при первом запросе)'));
+  } catch (e) { row('Puter', false, e.message); }
+
   /* free engine */
   try {
     const r = await fetch('https://text.pollinations.ai/openai', {
@@ -3642,6 +3767,7 @@ const ACTIONS = {
   'save-settings': () => saveSettings(),
   'wipe': () => wipeAll(),
   'diagnose': () => diagnose(),
+  'puter-refresh': () => { fillPuterModels(true); toast('Список моделей обновляется…', 'info'); },
   'deploy': () => prepareDeploy(),
   'deploy-studio': () => deployStudio(),
   'dp-provider': el => setDpProvider(el.dataset.p),
@@ -3950,7 +4076,7 @@ else init();
 /* expose a small debug surface */
 window.Studio = { S, runAgent, runCli, updatePreview, exportZip, parseResponse, computeChanges, applyChanges,
   lineDiff, modularize, zipBlob, callGemini, callGroq, callClaude, callOpenAI, callPollinations,
-  listGeminiModels, diagnose, saveCfg, openDeploy, runDeploy, deployGithub, deployNetlify,
+  listGeminiModels, diagnose, saveCfg, openDeploy, runDeploy, deployGithub, deployNetlify, callPuter, puterModels, loadPuter,
   firebaseHandoff, filesToDeploy, setStatus, setDpProvider, gzipBytes, sha256hex };
 
 })();
